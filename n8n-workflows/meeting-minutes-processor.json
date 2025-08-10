@@ -1,0 +1,406 @@
+{
+  "name": "Meeting Minutes Processor",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "meeting-upload",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Meeting Upload Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "webhookId": "meeting-upload-webhook"
+    },
+    {
+      "parameters": {
+        "operation": "extract",
+        "extractionMode": "json",
+        "jsonPath": "$.meetingId"
+      },
+      "id": "extract-meeting-id",
+      "name": "Extract Meeting ID",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "operation": "transcribe",
+        "inputType": "file",
+        "language": "en",
+        "temperature": 0,
+        "responseFormat": "json",
+        "options": {
+          "prompt": "This is a business meeting recording. Please transcribe accurately with proper punctuation and speaker identification where possible."
+        }
+      },
+      "id": "whisper-transcription",
+      "name": "Whisper Transcription",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE meetings SET status = 'processing', processed_at = NOW() WHERE id = $1",
+        "additionalFields": {
+          "parameters": [
+            "={{ $node['Extract Meeting ID'].json.meetingId }}"
+          ]
+        }
+      },
+      "id": "update-processing-status",
+      "name": "Update Processing Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        900,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "transcripts",
+        "columns": "meeting_id, raw_transcript, confidence_score, language, processing_time",
+        "additionalFields": {
+          "values": [
+            {
+              "column": "meeting_id",
+              "value": "={{ $node['Extract Meeting ID'].json.meetingId }}"
+            },
+            {
+              "column": "raw_transcript",
+              "value": "={{ $node['Whisper Transcription'].json.text }}"
+            },
+            {
+              "column": "confidence_score",
+              "value": "0.95"
+            },
+            {
+              "column": "language",
+              "value": "en"
+            },
+            {
+              "column": "processing_time",
+              "value": "={{ $node['Whisper Transcription'].json.processingTime || 0 }}"
+            }
+          ]
+        }
+      },
+      "id": "save-transcript",
+      "name": "Save Transcript",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "operation": "message",
+        "model": "gpt-4-turbo-preview",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are an expert meeting minutes assistant. Analyze the following meeting transcript and provide a comprehensive summary with the following structure:\n\n1. Executive Summary (2-3 sentences)\n2. Key Discussion Points (bullet points)\n3. Decisions Made (bullet points)\n4. Action Items (detailed with assignee if mentioned, priority, and suggested due dates)\n\nFormat your response as valid JSON with the following structure:\n{\n  \"executiveSummary\": \"...\",\n  \"keyPoints\": [...],\n  \"decisionsMade\": [...],\n  \"actionItems\": [\n    {\n      \"title\": \"...\",\n      \"description\": \"...\",\n      \"assignee\": \"...\",\n      \"priority\": \"high|medium|low\",\n      \"suggestedDueDate\": \"YYYY-MM-DD\"\n    }\n  ]\n}"
+            },
+            {
+              "role": "user",
+              "content": "Please analyze this meeting transcript:\n\n{{ $node['Save Transcript'].json.raw_transcript }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.3,
+          "maxTokens": 2000
+        }
+      },
+      "id": "gpt-analysis",
+      "name": "GPT Analysis",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        1340,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO summaries (meeting_id, executive_summary, key_points, decisions_made, model_used) VALUES ($1, $2, $3, $4, $5)",
+        "additionalFields": {
+          "parameters": [
+            "={{ $node['Extract Meeting ID'].json.meetingId }}",
+            "={{ JSON.parse($node['GPT Analysis'].json.choices[0].message.content).executiveSummary }}",
+            "={{ JSON.stringify(JSON.parse($node['GPT Analysis'].json.choices[0].message.content).keyPoints) }}",
+            "={{ JSON.stringify(JSON.parse($node['GPT Analysis'].json.choices[0].message.content).decisionsMade) }}",
+            "gpt-4-turbo-preview"
+          ]
+        }
+      },
+      "id": "save-summary",
+      "name": "Save Summary",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        1560,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const analysis = JSON.parse($node['GPT Analysis'].json.choices[0].message.content);\nconst meetingId = $node['Extract Meeting ID'].json.meetingId;\n\nconst actionItems = analysis.actionItems.map(item => ({\n  meeting_id: meetingId,\n  title: item.title,\n  description: item.description,\n  assignee: item.assignee || null,\n  priority: item.priority || 'medium',\n  due_date: item.suggestedDueDate || null,\n  status: 'pending'\n}));\n\nreturn actionItems.map(item => ({ json: item }));"
+      },
+      "id": "process-action-items",
+      "name": "Process Action Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        1780,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": "public",
+        "table": "action_items",
+        "columns": "meeting_id, title, description, assignee, priority, due_date, status",
+        "additionalFields": {
+          "values": [
+            {
+              "column": "meeting_id",
+              "value": "={{ $json.meeting_id }}"
+            },
+            {
+              "column": "title",
+              "value": "={{ $json.title }}"
+            },
+            {
+              "column": "description",
+              "value": "={{ $json.description }}"
+            },
+            {
+              "column": "assignee",
+              "value": "={{ $json.assignee }}"
+            },
+            {
+              "column": "priority",
+              "value": "={{ $json.priority }}"
+            },
+            {
+              "column": "due_date",
+              "value": "={{ $json.due_date }}"
+            },
+            {
+              "column": "status",
+              "value": "={{ $json.status }}"
+            }
+          ]
+        }
+      },
+      "id": "save-action-items",
+      "name": "Save Action Items",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        2000,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE meetings SET status = 'completed', processed_at = NOW() WHERE id = $1",
+        "additionalFields": {
+          "parameters": [
+            "={{ $node['Extract Meeting ID'].json.meetingId }}"
+          ]
+        }
+      },
+      "id": "mark-completed",
+      "name": "Mark Completed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        2220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"success\": true,\n  \"meetingId\": \"{{ $node['Extract Meeting ID'].json.meetingId }}\",\n  \"status\": \"completed\",\n  \"message\": \"Meeting successfully processed and action items extracted\",\n  \"processingTime\": \"{{ $workflow.createdAt }}\"\n}",
+        "options": {}
+      },
+      "id": "success-response",
+      "name": "Success Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        2440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"success\": false,\n  \"error\": \"{{ $node.error.message }}\",\n  \"meetingId\": \"{{ $node['Extract Meeting ID'].json.meetingId || 'unknown' }}\",\n  \"step\": \"{{ $node.name }}\"\n}",
+        "options": {}
+      },
+      "id": "error-response",
+      "name": "Error Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        2440,
+        500
+      ]
+    }
+  ],
+  "connections": {
+    "Meeting Upload Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract Meeting ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Meeting ID": {
+      "main": [
+        [
+          {
+            "node": "Whisper Transcription",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Whisper Transcription": {
+      "main": [
+        [
+          {
+            "node": "Update Processing Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Processing Status": {
+      "main": [
+        [
+          {
+            "node": "Save Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Transcript": {
+      "main": [
+        [
+          {
+            "node": "GPT Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GPT Analysis": {
+      "main": [
+        [
+          {
+            "node": "Save Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Summary": {
+      "main": [
+        [
+          {
+            "node": "Process Action Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Action Items": {
+      "main": [
+        [
+          {
+            "node": "Save Action Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Action Items": {
+      "main": [
+        [
+          {
+            "node": "Mark Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Completed": {
+      "main": [
+        [
+          {
+            "node": "Success Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "id": "meeting-minutes-processor",
+  "tags": []
+}
